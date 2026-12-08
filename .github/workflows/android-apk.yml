@@ -31,16 +31,39 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Decode signing key
+        env:
+          YIYIN_KEYSTORE_B64: ${{ secrets.YIYIN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$YIYIN_KEYSTORE_B64" ]; then
+            echo "$YIYIN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/yiyin.p12"
+            echo "YIYIN_KEYSTORE=$RUNNER_TEMP/yiyin.p12" >> "$GITHUB_ENV"
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未配置 YIYIN_KEYSTORE_B64，将产出未签名 APK"
+          fi
+
       - name: Build release APK
         working-directory: android
+        env:
+          YIYIN_STORE_PASSWORD: ${{ secrets.YIYIN_STORE_PASSWORD }}
+          YIYIN_KEY_ALIAS: ${{ secrets.YIYIN_KEY_ALIAS }}
+          YIYIN_KEY_PASSWORD: ${{ secrets.YIYIN_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Verify signature
+        if: env.SIGNED == 'true'
+        env:
+          EXPECTED_SHA256: ${{ secrets.YIYIN_CERT_SHA256 }}
         run: |
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
           echo "APK: $APK"
           ls -la "$APK"
-          $ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs "$APK" | head -20
+          OUT=$($ANDROID_HOME/build-tools/34.0.0/apksigner verify --print-certs "$APK")
+          echo "$OUT" | head -20
+          if [ -n "$EXPECTED_SHA256" ]; then
+            echo "$OUT" | grep -i "SHA-256 digest" | grep -iq "$(echo "$EXPECTED_SHA256" | tr -d ':')"               || { echo "::error::签名证书与预期指纹不一致"; exit 1; }
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

@@ -5,3 +5,10 @@ local.properties
 .idea/
 # 本地预览/测试文件
 app/src/main/assets/www/_test/
+
+# 签名材料不入库
+signing/
+*.p12
+*.jks
+*.keystore
+keystore.properties

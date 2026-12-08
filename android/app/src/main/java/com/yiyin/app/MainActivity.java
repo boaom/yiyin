@@ -32,7 +32,6 @@ import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -51,6 +50,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
 
+    private final Object lock = new Object();
     private final StringBuilder b64 = new StringBuilder();
     private String pendingName = "yiyin.jpg";
     private String pendingMode = "gallery";
@@ -77,18 +77,24 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
-        s.setAllowContentAccess(true);
+        s.setAllowContentAccess(false);
         s.setSupportZoom(false);
         s.setBuiltInZoomControls(false);
         s.setLoadWithOverviewMode(false);
         s.setUseWideViewPort(false);
         s.setMediaPlaybackRequiresUserGesture(true);
         s.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(false);
 
         webView.addJavascriptInterface(new Bridge(), "YiyinAndroid");
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri u = request.getUrl();
+                // 只允许加载内置资源；任何外部跳转一律拦截，避免 JS 桥暴露给外部页面
+                return u == null || !ASSET_HOST.equals(u.getHost());
+            }
+
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -156,6 +162,7 @@ public class MainActivity extends Activity {
         Uri uri = null;
         if (Intent.ACTION_VIEW.equals(action)) {
             uri = intent.getData();
+            if (uri != null && !"content".equals(uri.getScheme())) uri = null;
         } else if (Intent.ACTION_SEND.equals(action)) {
             if (Build.VERSION.SDK_INT >= 33) {
                 try {
@@ -183,7 +190,7 @@ public class MainActivity extends Activity {
 
     private InputStream openStream(Uri uri) throws IOException {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme();
-        if ("file".equals(scheme)) return new FileInputStream(new File(uri.getPath()));
+        if ("file".equals(scheme)) throw new IOException("不支持 file:// 来源");
         InputStream is = getContentResolver().openInputStream(uri);
         if (is == null) throw new IOException("无法读取该文件");
         return is;
@@ -276,15 +283,29 @@ public class MainActivity extends Activity {
             fileCallback = null;
             return;
         }
-        if (requestCode == REQ_STORAGE) {
-            if (resultCode == RESULT_OK) commitWrite();
-            else {
-                toast("没有存储权限，无法保存");
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_STORAGE) return;
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            // 授权后用保留下来的缓冲继续写入，并通知页面
+            commitWrite();
+            final String res;
+            synchronized (lock) { res = lastResult; }
+            if (webView != null) {
+                webView.evaluateJavascript("window.__yiyinSaveResult&&window.__yiyinSaveResult(" + JSONObject.quote(res) + ")", null);
+            }
+        } else {
+            synchronized (lock) {
+                b64.setLength(0);
                 pendingMode = null;
             }
-            return;
+            toast("没有存储权限，无法保存");
         }
-        super.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override
@@ -314,20 +335,37 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED;
     }
 
+    /** 文件名只保留安全字符，去掉路径分隔符与 .. */
+    static String sanitizeName(String name) {
+        String n = name == null ? "" : name;
+        n = n.replace('\\', '_').replace('/', '_').replace("..", "_");
+        n = n.replaceAll("[\\p{Cntrl}:*?\"<>|]", "_").trim();
+        if (n.length() > 120) n = n.substring(0, 120);
+        if (n.isEmpty() || n.startsWith(".")) n = "yiyin.jpg";
+        if (!n.toLowerCase().endsWith(".jpg") && !n.toLowerCase().endsWith(".jpeg")) n = n + ".jpg";
+        return n;
+    }
+
     private void commitWrite() {
-        String mode = pendingMode;
-        String name = pendingName;
-        pendingMode = null;
-        if (mode == null) return;
+        final String mode;
+        final String name;
+        final String data;
+        synchronized (lock) {
+            mode = pendingMode;
+            name = sanitizeName(pendingName);
+            pendingMode = null;
+            if (mode == null) return;
+            data = b64.toString();
+            b64.setLength(0);
+        }
 
         byte[] bytes;
         try {
-            bytes = Base64.decode(b64.toString(), Base64.DEFAULT);
+            bytes = Base64.decode(data, Base64.DEFAULT);
         } catch (IllegalArgumentException e) {
             fail("数据解码失败");
             return;
         }
-        b64.setLength(0);
 
         try {
             ContentResolver cr = getContentResolver();
@@ -335,18 +373,20 @@ public class MainActivity extends Activity {
             values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
             values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
             Uri uri;
-            OutputStream os;
 
             if (Build.VERSION.SDK_INT >= 29) {
                 values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/壹印");
                 values.put(MediaStore.Images.Media.IS_PENDING, 1);
                 uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
                 if (uri == null) throw new IOException("MediaStore 插入失败");
-                os = cr.openOutputStream(uri);
-                if (os == null) throw new IOException("无法写入相册");
-                os.write(bytes);
-                os.flush();
-                os.close();
+                try (OutputStream os = cr.openOutputStream(uri)) {
+                    if (os == null) throw new IOException("无法写入相册");
+                    os.write(bytes);
+                    os.flush();
+                } catch (IOException e) {
+                    cr.delete(uri, null, null); // 清理半成品
+                    throw e;
+                }
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Images.Media.IS_PENDING, 0);
                 cr.update(uri, done, null, null);
@@ -354,10 +394,14 @@ public class MainActivity extends Activity {
                 File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "壹印");
                 if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建目录");
                 File out = new File(dir, name);
-                FileOutputStream fos = new FileOutputStream(out);
-                fos.write(bytes);
-                fos.flush();
-                fos.close();
+                // 二次确认没有逃出目标目录
+                if (!out.getCanonicalPath().startsWith(dir.getCanonicalPath() + File.separator)) {
+                    throw new IOException("非法文件名");
+                }
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
                 ContentValues scan = new ContentValues();
                 scan.put(MediaStore.Images.Media.DATA, out.getAbsolutePath());
                 scan.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
@@ -367,25 +411,28 @@ public class MainActivity extends Activity {
             }
 
             if ("share".equals(mode)) {
-                Intent send = new Intent(Intent.ACTION_SEND);
-                send.setType("image/jpeg");
-                send.putExtra(Intent.EXTRA_STREAM, uri);
-                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                Intent chooser = Intent.createChooser(send, "分享印框");
-                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(chooser);
+                final Uri shareUri = uri;
+                runOnUiThread(() -> {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("image/jpeg");
+                    send.putExtra(Intent.EXTRA_STREAM, shareUri);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    Intent chooser = Intent.createChooser(send, "分享印框");
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(chooser);
+                });
             }
 
             JSONObject res = new JSONObject();
             res.put("ok", true);
             res.put("path", name);
-            synchronized (this) { lastResult = res.toString(); }
+            synchronized (lock) { lastResult = res.toString(); }
         } catch (Exception e) {
             fail(e.getMessage() == null ? "保存失败" : e.getMessage());
         }
     }
 
-    private String lastResult = "{}";
+    private volatile String lastResult = "{}";
     private Uri pendingViewUri;
     private boolean pageReady;
 
@@ -394,44 +441,49 @@ public class MainActivity extends Activity {
             JSONObject res = new JSONObject();
             res.put("ok", false);
             res.put("error", msg == null ? "保存失败" : msg);
-            synchronized (this) { lastResult = res.toString(); }
+            synchronized (lock) { lastResult = res.toString(); }
         } catch (Exception ignored) {
         }
     }
 
     public class Bridge {
+        private static final int MAX_B64 = 160 * 1024 * 1024; // 约 120MB 原始数据上限
+
         @JavascriptInterface
         public void beginWrite(String name, String mode) {
-            synchronized (MainActivity.this) {
+            synchronized (lock) {
                 b64.setLength(0);
                 pendingName = (name == null || name.isEmpty()) ? "yiyin.jpg" : name;
-                pendingMode = (mode == null || mode.isEmpty()) ? "gallery" : mode;
+                pendingMode = "share".equals(mode) ? "share" : "gallery";
                 lastResult = "{}";
             }
         }
 
         @JavascriptInterface
         public void writeChunk(String chunk) {
-            if (chunk != null) b64.append(chunk);
+            if (chunk == null) return;
+            synchronized (lock) {
+                if (b64.length() + chunk.length() > MAX_B64) {
+                    b64.setLength(0);
+                    pendingMode = null;
+                    return;
+                }
+                b64.append(chunk);
+            }
         }
 
         @JavascriptInterface
         public String endWrite() {
+            synchronized (lock) {
+                if (pendingMode == null) return "{\"ok\":false,\"error\":\"数据过大或未开始写入\"}";
+            }
             if (needLegacyStorage()) {
                 runOnUiThread(() -> requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE));
-                try {
-                    JSONObject res = new JSONObject();
-                    res.put("ok", false);
-                    res.put("error", "需要存储权限，请授权后再点保存");
-                    return res.toString();
-                } catch (Exception e) {
-                    return "{\"ok\":false}";
-                }
+                // 缓冲保留，授权后在 onRequestPermissionsResult 里继续写入
+                return "{\"ok\":false,\"pending\":true,\"error\":\"需要存储权限，授权后会自动保存\"}";
             }
             commitWrite();
-            synchronized (MainActivity.this) {
-                return lastResult;
-            }
+            return lastResult;
         }
 
         @JavascriptInterface
