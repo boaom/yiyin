@@ -305,6 +305,9 @@ public class MainActivity extends Activity {
                 pendingMode = null;
             }
             toast("没有存储权限，无法保存");
+            if (webView != null) {
+                webView.evaluateJavascript("window.__yiyinSaveResult&&window.__yiyinSaveResult(" + JSONObject.quote("{\"ok\":false,\"error\":\"没有存储权限，无法保存\"}") + ")", null);
+            }
         }
     }
 

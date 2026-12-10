@@ -246,6 +246,7 @@ window.__yiyinSaveResult = (raw) => {
     if (p) p.resolve(res.path || '')
   }
   else if (p) p.reject(new Error(res.error || '保存失败'))
+  else toast(res.error || '保存失败')
 }
 
 async function saveBlob(blob, name, mode) {
