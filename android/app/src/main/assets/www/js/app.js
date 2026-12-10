@@ -233,6 +233,22 @@ function outName(img) {
   return `壹印_${base}_${stamp}.jpg`
 }
 
+let pendingSave = null
+
+// 原生在旧系统授权存储权限后回调这里
+window.__yiyinSaveResult = (raw) => {
+  let res = {}
+  try { res = JSON.parse(raw || '{}') } catch (e) { res = { ok: false, error: raw } }
+  const p = pendingSave
+  pendingSave = null
+  if (res.ok) {
+    toast('已保存到相册 Pictures/壹印')
+    if (p) p.resolve(res.path || '')
+  }
+  else if (p) p.reject(new Error(res.error || '保存失败'))
+  else toast(res.error || '保存失败')
+}
+
 async function saveBlob(blob, name, mode) {
   if (BRIDGE && BRIDGE.beginWrite) {
     const b64 = await blobToBase64(blob)
@@ -242,6 +258,10 @@ async function saveBlob(blob, name, mode) {
     const raw = BRIDGE.endWrite()
     let res = {}
     try { res = JSON.parse(raw || '{}') } catch (e) { res = { ok: false, error: raw } }
+    if (res.pending) {
+      // 等待用户授权，原生授权后会调用 __yiyinSaveResult
+      return new Promise((resolve, reject) => { pendingSave = { resolve, reject } })
+    }
     if (!res.ok) throw new Error(res.error || '保存失败')
     return res.path || ''
   }
@@ -264,6 +284,7 @@ async function doRenderAndSave(share) {
     const res = await renderFull()
     const blob = await canvasToBlob(res.canvas, state.config.options.quality)
     state.lastBlob = blob
+    if (state.lastUrl) URL.revokeObjectURL(state.lastUrl)
     state.lastUrl = URL.createObjectURL(blob)
     const name = outName(img)
     const path = await saveBlob(blob, name, share ? 'share' : 'gallery')
@@ -378,6 +399,7 @@ async function loadFonts() {
     try {
       const url = URL.createObjectURL(new Blob([f.bytes], { type: 'font/ttf' }))
       const ok = await registerFont(f.name, url).catch(() => false)
+      URL.revokeObjectURL(url)
       if (ok) list.push({ name: f.name, source: 'imported', id: f.id })
     }
     catch (e) { console.warn('字体注册失败', f.name, e) }
@@ -445,6 +467,7 @@ async function importFontFile(file) {
   await idbPut({ id: uuid(), name, bytes })
   const url = URL.createObjectURL(new Blob([bytes]))
   const ok = await registerFont(name, url).catch(() => false)
+  URL.revokeObjectURL(url)
   if (!ok) { toast('字体解析失败'); return }
   state.fonts.push({ name, source: 'imported' })
   state.config.options.font = name
